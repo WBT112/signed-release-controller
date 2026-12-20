@@ -600,6 +600,59 @@ jobs:
               need(before.get(COMPONENT)==after.get(COMPONENT) or 'infrastructure/dev-relay-enrollment.md' not in after,
                    'Changed component plan requires completed relay retirement')
               checked_component(after.get(COMPONENT),host,target,historical=before.get(COMPONENT)==after.get(COMPONENT))
+              if before.get(COMPONENT)!=after.get(COMPONENT) and COMPONENT in after:
+                  # A staged proposal is not itself a source authorization.
+                  # Recheck new native controller payloads against exact
+                  # regular reviewed Main blobs, independent of stage input.
+                  rows=json.loads(after[COMPONENT])['files']
+                  if any(row['component']=='controller' for row in rows):
+                      candidates={e['sha'] for name,e in source_entries.items()
+                          if name.startswith(('infrastructure/','scripts/')) and e.get('mode')=='100644'
+                          and e.get('type')=='blob' and oid(e.get('sha'))}
+                      # Fixed canonical source mapping for already enrolled native
+                      # overlays. Do not execute candidate code or admit arbitrary
+                      # application modules into this protected controller.
+                      overlay_members={
+                          'overlay/maintenance_alert.py',
+                          'overlay/maintenance_approval.py',
+                          'overlay/maintenance_backup_retention.py',
+                          'overlay/maintenance_backup_retirement.py',
+                          'overlay/maintenance_checkout.py',
+                          'overlay/maintenance_checkpoint.py',
+                          'overlay/maintenance_ci_receipt.py',
+                          'overlay/maintenance_drain.py',
+                          'overlay/maintenance_effects.py',
+                          'overlay/maintenance_environment.py',
+                          'overlay/maintenance_gate.py',
+                          'overlay/maintenance_gates.py',
+                          'overlay/maintenance_hold.py',
+                          'overlay/maintenance_local.py',
+                          'overlay/maintenance_migration.py',
+                          'overlay/maintenance_migration_effect.py',
+                          'overlay/maintenance_migration_recipe.py',
+                          'overlay/maintenance_receipt_transport.py',
+                          'overlay/maintenance_reference.py',
+                          'overlay/maintenance_repeatable.py',
+                          'overlay/maintenance_runtime_admission.py',
+                          'overlay/maintenance_runtime_exchange.py',
+                          'overlay/maintenance_runtime_stage.py',
+                          'overlay/maintenance_smoke.py',
+                          'overlay/maintenance_snapshot.py',
+                          'overlay/maintenance_sqlite.py',
+                          'overlay/maintenance_tick.py',
+                          'overlay/maintenance_transaction.py',
+                          'overlay/maintenance_writer_client.py',
+                      }
+                      for row in rows:
+                          if row['component']!='controller':
+                              continue
+                          raw=base64.b64decode(row['content'],validate=True)
+                          oid_value=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                          e=source_entries.get('mecfs/'+row['file'].removeprefix('overlay/'),{})
+                          overlay=(row['file'] in overlay_members and e.get('mode')=='100644'
+                              and e.get('type')=='blob' and e.get('sha')==oid_value)
+                          need((oid_value in candidates or overlay) and blob(oid_value)==raw,
+                               'Controller component payload differs from verified Main')
               if RECOVERY in after:
                   checked_recovery(after[RECOVERY],before,after,host,target)
                   need(host_sources is None,'Recovery cannot change component payload sources')
@@ -871,7 +924,7 @@ jobs:
         env:
           PROPOSAL: ${{ inputs.proposal }}
           EXPECTED_REVISION: ${{ inputs.revision }}
-          TOOL_REVISION: "462fe60f4563399dc1d06898884958a252bc798c"
+          TOOL_REVISION: "471e8489bab5217b63b93348282371e5defddae4"
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
@@ -977,7 +1030,9 @@ jobs:
                   request = admin_stage.parse(raw)
                   changes = request.get("changes")
                   need(isinstance(changes, dict) and set(changes) in (
-                      {"component_plan", "component_sources"}, {"recovery_requests"}))
+                      {"component_plan", "component_sources"},
+                      {"component_plan", "component_sources", "controller_predecessor"},
+                      {"recovery_requests"}))
                   fetch_source(request["ci"]["revision"])
                   metadata = checkout("metadata", meta)
                   def metadata_git(*args, data=None):
