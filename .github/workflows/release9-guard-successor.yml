@@ -12,13 +12,18 @@ on:
         required: true
         type: string
       operation:
-        description: Preview or authorize this exact protected merge
+        description: Release (validate and publish), preview only, or legacy publish
         required: true
         default: preview
         type: choice
         options:
           - preview
           - publish
+          - release
+      revision:
+        description: Expected independently reviewed operator revision (required for release)
+        required: false
+        type: string
 permissions: {}
 concurrency:
   group: infrastructure-admin-release
@@ -34,14 +39,15 @@ jobs:
         shell: bash
         env:
           TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
+          EXPECTED_REVISION: ${{ inputs.revision }}
           PR: ${{ inputs.pr }}
           MERGE: ${{ inputs.merge }}
           OPERATION: ${{ inputs.operation }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
-          ADMIN_SIGNING_KEY: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_KEY || '' }}
-          ADMIN_SIGNING_PASSPHRASE: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
+          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_KEY || '' }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -58,9 +64,10 @@ jobs:
           operation = os.environ["OPERATION"]
           pr = os.environ["PR"]
           merge = os.environ["MERGE"]
-          need(operation in ("preview","publish") and re.fullmatch(r"[1-9][0-9]*",pr) and re.fullmatch(r"[a-f0-9]{40}",merge), "Invalid exact guard selection")
+          need(operation in ("preview","publish","release") and re.fullmatch(r"[1-9][0-9]*",pr) and re.fullmatch(r"[a-f0-9]{40}",merge), "Invalid exact guard selection")
           src, meta = cfg["source_repository"], cfg["metadata_repository"]
           need(re.fullmatch(r"[a-f0-9]{40}", pin) is not None, "Missing independently reviewed operator revision")
+          need(operation != "release" or os.environ.get("EXPECTED_REVISION") == pin, "Operator revision differs")
           need(cfg["source_repository_id"] == 1483307280, "Wrong source repository")
           need(all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)), "Invalid repository configuration")
 
@@ -112,7 +119,7 @@ jobs:
                   path.chmod(0o600)
               sign_args = []
               ask = root / "sign-askpass"
-              if operation == "publish":
+              if operation in ("publish", "release"):
                   need(bool(os.environ.get("ADMIN_SIGNING_KEY")), "Missing admin signing key")
                   key = root / "admin-key"
                   key.write_text(os.environ["ADMIN_SIGNING_KEY"].rstrip("\r\n") + "\n")
@@ -150,7 +157,7 @@ jobs:
                   )
               except subprocess.TimeoutExpired as exc:
                   emit_child_diagnostics(exc.stderr, partial=True)
-                  code = "publication-outcome-unknown" if operation == "publish" else "subprocess-timeout"
+                  code = "publication-outcome-unknown" if operation in ("publish", "release") else "subprocess-timeout"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               emit_child_diagnostics(result.stderr)
               if result.returncode:
@@ -161,7 +168,7 @@ jobs:
                            "unexpected-local-error"}
                   matches = re.findall(r"^ME-SIGNER-FAILURE: ([a-z-]+)$", result.stderr, re.MULTILINE)
                   code = matches[0] if len(matches) == 1 and matches[0] in codes else "unclassified-child-failure"
-                  if operation == "publish" and code in {"subprocess-timeout", "unclassified-child-failure"}:
+                  if operation in ("publish", "release") and code in {"subprocess-timeout", "unclassified-child-failure"}:
                       code = "publication-outcome-unknown"
                   raise SystemExit(f"Signer {operation} failed: {code}; exit={result.returncode}; PR={pr}; merge={merge}")
               # Expose only fixed, validated identities to API-readable job logs.
@@ -181,7 +188,7 @@ jobs:
                   ):
                       raise ValueError("Invalid result identities")
               except (ValueError, KeyError, TypeError):
-                  code = "publication-outcome-unknown" if operation == "publish" else "invalid-preview-result"
+                  code = "publication-outcome-unknown" if operation in ("publish", "release") else "invalid-preview-result"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               report = dict(operation=operation, pr=int(pr), merge=merge, operator=pin,
                             old_guard=value["old_guard"], new_guard=value["new_guard"],

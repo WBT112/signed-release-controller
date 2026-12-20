@@ -4,24 +4,30 @@ on:
   workflow_dispatch:
     inputs:
       proposal:
-        description: Immutable reviewed proposal commit SHA
+        description: Immutable reviewed proposal or stage request commit SHA
         required: true
         type: string
       operation:
-        description: Review only or authorize the exact proposal
+        description: Release (validate and publish), stage only, preview only or legacy publish
         required: true
         default: preview
         type: choice
         options:
           - preview
           - publish
+          - release
+          - stage
+      revision:
+        description: Independently reviewed operator revision (stage only)
+        required: false
+        type: string
 permissions: {}
 concurrency:
   group: infrastructure-admin-release
   cancel-in-progress: false
 jobs:
   release:
-    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003'
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && inputs.operation != 'stage'
     environment: administrative-release
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -34,8 +40,8 @@ jobs:
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
-          ADMIN_SIGNING_KEY: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_KEY || '' }}
-          ADMIN_SIGNING_PASSPHRASE: ${{ inputs.operation == 'publish' && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
+          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_KEY || '' }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -143,7 +149,7 @@ jobs:
           for secret in ('SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN'):
               need(bool(os.environ.get(secret)), 'Missing required repository secret: ' + secret)
           operation = os.environ['OPERATION']
-          need(operation in ('preview','publish'), 'Unknown operator choice')
+          need(operation in ('preview','publish','release'), 'Unknown operator choice')
           need(operation=='preview' or bool(os.environ.get('ADMIN_SIGNING_KEY')), 'Missing admin signing key')
           ref = os.environ['PROPOSAL']
           need(oid(ref), 'Use the full immutable proposal commit SHA')
@@ -821,7 +827,7 @@ jobs:
                       f.write('\nGuard change requires a native transition; publish remains disabled.\n')
                   f.write('\nPublication is not host acceptance. Check signed host status.\n')
               pushes=[]
-              if operation=='publish' and any(v[0]=='publish' for v in decisions.values()):
+              if operation in ('publish','release') and any(v[0]=='publish' for v in decisions.values()):
                   key = tmp/'admin-key'
                   key.write_text(os.environ['ADMIN_SIGNING_KEY'].rstrip('\r\n')+'\n',encoding='ascii')
                   key.chmod(0o600)
@@ -852,4 +858,186 @@ jobs:
                   fetch()
                   need(all(tip(name)==sha for name,sha in pushes),'Publication readback mismatch')
               print('PASS review only' if operation=='preview' else 'PASS publication or existing exact request; host acceptance separate')
+          PY
+
+  stage:
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && inputs.operation == 'stage'
+    environment: administrative-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Stage unsigned proposal in private transport
+        shell: bash
+        env:
+          PROPOSAL: ${{ inputs.proposal }}
+          EXPECTED_REVISION: ${{ inputs.revision }}
+          TOOL_REVISION: "462fe60f4563399dc1d06898884958a252bc798c"
+          RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
+          SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
+          METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import urllib.request
+          import time
+          from pathlib import Path
+
+          SHA = re.compile(r"[0-9a-f]{40}")
+          HOSTS = ("mcfeuer-wsl", "mecfs-recherche01")
+          REQUEST = "operator/admin-stage-request.json"
+          FILES = {"operator/admin-proposal.json", *("operator/bundle-" + h + ".zip" for h in HOSTS)}
+
+          def need(ok):
+              if not ok:
+                  raise ValueError("stage refused")
+
+          def oid(v):
+              return isinstance(v, str) and SHA.fullmatch(v) is not None
+
+          def private_metadata(repo, token):
+              class NoRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self, *args, **kwargs):
+                      return None
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+              req = urllib.request.Request("https://api.github.com/repos/" + repo, headers={
+                  "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "administrative-stage"})
+              with opener.open(req, timeout=30) as response:
+                  raw = response.read(100_001)
+              need(len(raw) <= 100_000)
+              info = json.loads(raw)
+              need(info.get("private") is True and info.get("full_name", "").lower() == repo.lower())
+
+
+          def main():
+              request_commit = os.environ["PROPOSAL"]
+              pin = os.environ["TOOL_REVISION"]
+              cfg = json.loads(os.environ["RELEASE_CONFIG"])
+              source_token = os.environ["SOURCE_READ_TOKEN"]
+              metadata_token = os.environ["METADATA_WRITE_TOKEN"]
+              need(oid(request_commit) and oid(pin) and os.environ["EXPECTED_REVISION"] == pin)
+              need(cfg["source_repository_id"] == 1483307280)
+              src, meta = cfg["source_repository"], cfg["metadata_repository"]
+              need(src != meta and all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)))
+              need(set(cfg["hosts"]) == set(HOSTS))
+              private_metadata(meta, metadata_token)
+              for key in ("RELEASE_CONFIG", "SOURCE_READ_TOKEN", "METADATA_WRITE_TOKEN"):
+                  os.environ.pop(key, None)
+              # Neither a signing key nor an arbitrary command is part of this job.
+              with tempfile.TemporaryDirectory(prefix="admin-stage-") as directory:
+                  root = Path(directory)
+                  common = {"PATH": "/usr/bin:/bin", "HOME": str(root), "LC_ALL": "C.UTF-8",
+                            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+                            "GIT_TERMINAL_PROMPT": "0", "PYTHONNOUSERSITE": "1"}
+                  def git(repo, *args, data=None, token=None):
+                      env = dict(common)
+                      if token is not None:
+                          env["STAGE_GIT_TOKEN"] = token
+                      return subprocess.check_output(
+                          ["/usr/bin/git", "--no-replace-objects", "-C", str(repo), *args],
+                          input=data, stderr=subprocess.DEVNULL, env=env, timeout=120)
+                  ask = root / "askpass"
+                  ask.write_text('#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" x-access-token;; *) printf "%s\\n" "$STAGE_GIT_TOKEN";; esac\n')
+                  ask.chmod(0o700)
+                  def checkout(name, remote):
+                      path = root / name
+                      path.mkdir(mode=0o700)
+                      git(path, "init", "-q")
+                      git(path, "remote", "add", "origin", "https://github.com/" + remote + ".git")
+                      git(path, "config", "core.askPass", str(ask))
+                      git(path, "config", "credential.helper", "")
+                      git(path, "config", "user.name", "Independent release controller")
+                      git(path, "config", "user.email", "release-controller@users.noreply.github.com")
+                      return path
+                  tools = checkout("source", src)
+                  def fetch_source(commit):
+                      need(oid(commit))
+                      git(tools, "fetch", "--no-tags", "--no-recurse-submodules", "origin", commit, token=source_token)
+                      need(git(tools, "rev-parse", "FETCH_HEAD").decode().strip() == commit)
+                  fetch_source(pin)
+                  git(tools, "checkout", "--detach", pin)
+                  fetch_source(request_commit)
+                  row = git(tools, "ls-tree", "-z", request_commit, "--", REQUEST)
+                  match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t" + REQUEST.encode() + rb"\0", row)
+                  need(match is not None)
+                  blob = match[1].decode()
+                  need(0 < int(git(tools, "cat-file", "-s", blob)) <= 2_000_000)
+                  raw = git(tools, "cat-file", "blob", blob)
+                  # Import only the independently reviewed pinned checkout, never the request commit.
+                  sys.path.insert(0, str(tools))
+                  from infrastructure import admin_stage
+                  from infrastructure.mailbox import Mailbox
+                  from scripts.ci_queue_http import ReadAPI
+                  request = admin_stage.parse(raw)
+                  changes = request.get("changes")
+                  need(isinstance(changes, dict) and set(changes) in (
+                      {"component_plan", "component_sources"}, {"recovery_requests"}))
+                  fetch_source(request["ci"]["revision"])
+                  metadata = checkout("metadata", meta)
+                  def metadata_git(*args, data=None):
+                      # The existing metadata credential is used only by the fixed Git port.
+                      need(args[0] in {"fetch", "rev-parse", "ls-tree", "cat-file"})
+                      return git(metadata, *args, data=data,
+                                 token=metadata_token if args[0] == "fetch" else None)
+                  allowed = {}
+                  for host in HOSTS:
+                      public = cfg["hosts"][host][1]
+                      need(isinstance(public, str) and re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]+)?", public))
+                      path = root / (host + ".allowed")
+                      path.write_text("mecfs-infra-result-" + host + " " + public + "\n")
+                      path.chmod(0o600)
+                      allowed[host] = path
+                  public = cfg["admin_public"]
+                  need(isinstance(public, str) and re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]+)?", public))
+                  admin = root / "admin.allowed"
+                  admin.write_text("mecfs-infra-admin-update " + public + "\n")
+                  admin.chmod(0o600)
+                  # All actual predecessor, CI, component, scope and signature checks are
+                  # performed by the existing unprivileged builder.
+                  files = admin_stage.stage(
+                      request, repo=tools, mailbox=Mailbox(metadata_git),
+                      api=ReadAPI(source_token, timeout=120, cache_immutable=True),
+                      now=int(time.time()), host_allowed=allowed, admin_allowed=admin)
+                  need(set(files) <= FILES and "operator/admin-proposal.json" in files and len(files) >= 2)
+                  publish_proposal(git, metadata, metadata_token, request_commit, files)
+
+
+          def publish_proposal(git, metadata, metadata_token, request_commit, files):
+              need(oid(request_commit) and set(files) <= FILES and "operator/admin-proposal.json" in files and len(files) >= 2)
+              # The signer repository is public. No package bytes, artifacts or raw
+              # diagnostics may leave the existing private metadata repository.
+              branch = "refs/heads/mecfs-admin-proposal-" + request_commit
+              entries = []
+              for name, data in sorted(files.items()):
+                  need(isinstance(data, bytes) and 0 < len(data) <= 2_000_000)
+                  obj = git(metadata, "hash-object", "-w", "--stdin", data=data).decode().strip()
+                  need(oid(obj))
+                  entries.append(("100644 blob " + obj + "\t" + name.split("/")[1] + "\0").encode())
+              subtree = git(metadata, "mktree", "-z", data=b"".join(entries)).decode().strip()
+              need(oid(subtree))
+              tree = git(metadata, "mktree", "-z",
+                         data=("040000 tree " + subtree + "\toperator\0").encode()).decode().strip()
+              need(oid(tree))
+              commit = git(metadata, "commit-tree", tree, "-m", "Unsigned administrative stage").decode().strip()
+              need(oid(commit))
+              # Creation-only CAS; never write a selected update or status ref.
+              need(not git(metadata, "ls-remote", "--refs", "origin", branch, token=metadata_token))
+              git(metadata, "push", "--force-with-lease=" + branch + ":", "origin",
+                  commit + ":" + branch, token=metadata_token)
+              need(git(metadata, "ls-remote", "--refs", "origin", branch, token=metadata_token).decode().strip() == commit + "\t" + branch)
+              print("PASS unsigned proposal staged in private transport; independent preview required")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception:
+                  # The signer repository is public; do not expose raw private errors.
+                  raise SystemExit("Administrative stage refused or transport outcome unknown; reconcile private proposal ref before retry") from None
           PY
