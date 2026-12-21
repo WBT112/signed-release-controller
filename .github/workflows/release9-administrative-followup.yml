@@ -460,7 +460,9 @@ jobs:
                        and isinstance(row['component'],str)
                        and re.fullmatch(r'[a-z][a-z0-9_-]{0,95}',row['component'])
                        and row['component']!='receipt-issuer'
-                       and isinstance(row['file'],str) and re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',row['file'])
+                       and isinstance(row['file'],str)
+                       and (re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',row['file'])
+                            or (row['component'],row['file'])==('registry-fusion-unit','mecfs-writer-selection@.service'))
                        and not row['file'].startswith('/') and str(PurePosixPath(row['file']))==row['file']
                        and not any(part in ('.','..') for part in PurePosixPath(row['file']).parts)
                        and (row['previous'] is None or hexdigest(row['previous']))
@@ -470,6 +472,26 @@ jobs:
                   identity=(row['component'],row['file'])
                   need(identity not in seen,'Duplicate component target')
                   seen.add(identity)
+              if any(row['component']=='registry-fusion-unit' for row in v['files']):
+                  exact={('controller',name) for name in (
+                      'overlay/maintenance_checkout.py','overlay/maintenance_repeatable.py',
+                      'overlay/maintenance_tick.py','overlay/maintenance_transaction.py',
+                      'overlay/maintenance_writer_client.py','protected_release_tick.py','manifest.json')}
+                  exact.add(('registry-fusion-unit','mecfs-writer-selection@.service'))
+                  unit=next(row for row in v['files'] if row['component']=='registry-fusion-unit')
+                  need(host=='mecfs-recherche01' and seen==exact
+                       and all(row['previous'] is not None for row in v['files'])
+                       and unit['previous']=='a576c2d048d5eb8a0a0bc6be595bab2e69dc839afeb3fdcfcfc8c754bc9cfdc8'
+                       and unit['sha256']=='c38802dc711cf6ed71aa96c920ec1648a020751b25c13172d3820456ddfd956b',
+                       'Unqualified registry fusion plan')
+
+          def checked_fusion_preimages(rows, observed, revision):
+              predecessors={(row['component'],row['file']):row['previous'] for row in rows}
+              components=observed.get('components',{})
+              need(components.get('writer-selection-unit')==predecessors[('registry-fusion-unit','mecfs-writer-selection@.service')]
+                   and components.get('controller')==predecessors[('controller','manifest.json')]
+                   and observed['native']['revision']==revision,
+                   'Signed registry fusion preimage differs')
 
           def checked_host_component(raw, host, target, source_entries, mapping):
               # The proposal commit binds this reserved V2 manifest and its
@@ -605,6 +627,19 @@ jobs:
                   # Recheck new native controller payloads against exact
                   # regular reviewed Main blobs, independent of stage input.
                   rows=json.loads(after[COMPONENT])['files']
+                  if any(row['component']=='registry-fusion-unit' for row in rows):
+                      # For this exact installed host profile all eight targets
+                      # are byte-identical to their canonical reviewed Main blobs.
+                      for row in rows:
+                          name=row['file']
+                          path=('mecfs/'+name.removeprefix('overlay/') if name.startswith('overlay/')
+                                else 'infrastructure/native-controller/registry-fusion/'+name)
+                          e=source_entries.get(path,{})
+                          raw=base64.b64decode(row['content'],validate=True)
+                          oid_value=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                          need(e.get('mode')=='100644' and e.get('type')=='blob'
+                               and e.get('sha')==oid_value and blob(oid_value)==raw,
+                               'Registry fusion payload differs from verified Main')
                   if any(row['component']=='controller' for row in rows):
                       candidates={e['sha'] for name,e in source_entries.items()
                           if name.startswith(('infrastructure/','scripts/')) and e.get('mode')=='100644'
@@ -840,7 +875,11 @@ jobs:
                       need(verify_sig(tmp,status['status.json'],status['status.sig'],public,'mecfs-infra-host-status-v1'),'Host status signature refused')
                       next_recovery=reviewed[host].get(RECOVERY)
                       intent=checked_recovery(next_recovery,before,reviewed[host],host,expected) if next_recovery is not None else None
-                      stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
+                      observed=stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
+                      if before.get(COMPONENT)!=reviewed[host].get(COMPONENT) and COMPONENT in reviewed[host]:
+                          rows=json.loads(reviewed[host][COMPONENT])['files']
+                          if any(row['component']=='registry-fusion-unit' for row in rows):
+                              checked_fusion_preimages(rows,observed,p['revision'])
                       if intent is not None and intent['lane']=='ap2':
                           historical=commit(intent['revision'])
                           need(historical.get('sha')==intent['revision'] and historical.get('tree',{}).get('sha')==intent['tree'],
@@ -924,7 +963,7 @@ jobs:
         env:
           PROPOSAL: ${{ inputs.proposal }}
           EXPECTED_REVISION: ${{ inputs.revision }}
-          TOOL_REVISION: "471e8489bab5217b63b93348282371e5defddae4"
+          TOOL_REVISION: "144002927552fef037faee8d07d8356213277257"
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
