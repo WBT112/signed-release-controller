@@ -1,5 +1,5 @@
 name: V9 protected guard successor
-run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr }} ${{ inputs.merge }}
+run-name: V9 guard ${{ inputs.operation }} PR ${{ inputs.pr }} ${{ inputs.merge }}${{ inputs.revision && format(' operator {0}', inputs.revision) || '' }}${{ inputs.ap1_continuation && format(' continuation {0}', inputs.ap1_continuation) || '' }}
 on:
   workflow_dispatch:
     inputs:
@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       operation:
-        description: Release (validate and publish), preview only, or legacy publish
+        description: Release, preview, legacy publish, or recover an existing exact transaction
         required: true
         default: preview
         type: choice
@@ -20,8 +20,17 @@ on:
           - preview
           - publish
           - release
+          - recover
       revision:
-        description: Expected independently reviewed operator revision (required for release)
+        description: Expected independently reviewed operator revision (required for release and typed preview)
+        required: false
+        type: string
+      ap1_operation:
+        description: Exact recovery incident digest for AP1-only release or existing-effect recovery
+        required: false
+        type: string
+      ap1_continuation:
+        description: Exact prepared AP1 progress and CI identity for existing-effect recovery
         required: false
         type: string
 permissions: {}
@@ -36,6 +45,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Prepare or authorize one protected guard successor
+        id: guard
         shell: bash
         env:
           TOOL_REVISION: ${{ vars.V9_OPERATOR_REVISION }}
@@ -43,11 +53,13 @@ jobs:
           PR: ${{ inputs.pr }}
           MERGE: ${{ inputs.merge }}
           OPERATION: ${{ inputs.operation }}
+          AP1_OPERATION: ${{ inputs.ap1_operation }}
+          AP1_CONTINUATION: ${{ inputs.ap1_continuation }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
-          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_KEY || '' }}
-          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
+          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release' || inputs.operation == 'recover') && secrets.ADMIN_SIGNING_KEY || '' }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release' || inputs.operation == 'recover') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -64,10 +76,15 @@ jobs:
           operation = os.environ["OPERATION"]
           pr = os.environ["PR"]
           merge = os.environ["MERGE"]
-          need(operation in ("preview","publish","release") and re.fullmatch(r"[1-9][0-9]*",pr) and re.fullmatch(r"[a-f0-9]{40}",merge), "Invalid exact guard selection")
+          ap1_operation = os.environ.get("AP1_OPERATION", "")
+          continuation = os.environ.get("AP1_CONTINUATION", "")
+          need((not continuation and not (ap1_operation and operation=="recover")) or (ap1_operation and operation=="recover" and re.fullmatch(r"[a-f0-9]{64}",continuation)), "Invalid AP1 continuation")
+          need(not ap1_operation or (operation in ("release", "recover") and re.fullmatch(r"[a-f0-9]{64}", ap1_operation)), "Invalid AP1-only release")
+          need(operation in ("preview","publish","release","recover") and re.fullmatch(r"[1-9][0-9]*",pr) and re.fullmatch(r"[a-f0-9]{40}",merge), "Invalid exact guard selection")
           src, meta = cfg["source_repository"], cfg["metadata_repository"]
           need(re.fullmatch(r"[a-f0-9]{40}", pin) is not None, "Missing independently reviewed operator revision")
-          need(operation != "release" or os.environ.get("EXPECTED_REVISION") == pin, "Operator revision differs")
+          expected = os.environ.get("EXPECTED_REVISION", "")
+          need((operation not in ("release", "recover") and not expected) or expected == pin, "Operator revision differs")
           need(cfg["source_repository_id"] == 1483307280, "Wrong source repository")
           need(all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)), "Invalid repository configuration")
 
@@ -118,15 +135,34 @@ jobs:
                   path.write_text(principal + " " + public + "\n")
                   path.chmod(0o600)
               sign_args = []
+              if os.environ.get("AP1_OPERATION"):
+                  need(cfg.get("native_policy_enrollment_merge") != merge and cfg.get("guard_policy_activation_merge") != merge, "AP1 release cannot enroll policy")
+                  sign_args.extend(["--ap1-operation", os.environ["AP1_OPERATION"]])
+              if os.environ.get("AP1_CONTINUATION"):
+                  sign_args.extend(["--ap1-continuation", os.environ["AP1_CONTINUATION"]])
+              if operation == "recover":
+                  sign_args.append("--recover-existing")
+              # This opt-in belongs to the independently administered signer
+              # config, not workflow_dispatch inputs or candidate files.
+              policy_merge = cfg.get("native_policy_enrollment_merge")
+              need(policy_merge is None or (isinstance(policy_merge, str) and re.fullmatch(r"[a-f0-9]{40}", policy_merge)), "Invalid dormant verifier enrollment identity")
+              if policy_merge == merge:
+                  need(operation != "publish" and os.environ.get("EXPECTED_REVISION") == pin, "Dormant verifier enrollment requires exact operator revision")
+                  sign_args.append("--enroll-native-policy-verifier")
+              activation_merge = cfg.get("guard_policy_activation_merge")
+              need(activation_merge is None or (isinstance(activation_merge, str) and re.fullmatch(r"[a-f0-9]{40}", activation_merge) and activation_merge != policy_merge), "Invalid policy activation identity")
+              if activation_merge == merge:
+                  need(operation != "publish" and os.environ.get("EXPECTED_REVISION") == pin, "Policy activation requires exact operator revision")
+                  sign_args.append("--activate-guard-policy")
               ask = root / "sign-askpass"
-              if operation in ("publish", "release"):
+              if operation in ("publish", "release", "recover"):
                   need(bool(os.environ.get("ADMIN_SIGNING_KEY")), "Missing admin signing key")
                   key = root / "admin-key"
                   key.write_text(os.environ["ADMIN_SIGNING_KEY"].rstrip("\r\n") + "\n")
                   key.chmod(0o600)
                   ask.write_text('#!/bin/sh\nprintf "%s\n" "$ADMIN_SIGNING_PASSPHRASE"\n')
                   ask.chmod(0o700)
-                  sign_args = ["--admin-key", str(key)]
+                  sign_args.extend(["--admin-key", str(key)])
               env = common | {
                   "SOURCE_READ_TOKEN": os.environ["SOURCE_READ_TOKEN"],
                   "METADATA_WRITE_TOKEN": os.environ["METADATA_WRITE_TOKEN"],
@@ -157,7 +193,7 @@ jobs:
                   )
               except subprocess.TimeoutExpired as exc:
                   emit_child_diagnostics(exc.stderr, partial=True)
-                  code = "publication-outcome-unknown" if operation in ("publish", "release") else "subprocess-timeout"
+                  code = "publication-outcome-unknown" if operation in ("publish", "release", "recover") else "subprocess-timeout"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               emit_child_diagnostics(result.stderr)
               if result.returncode:
@@ -168,8 +204,22 @@ jobs:
                            "unexpected-local-error"}
                   matches = re.findall(r"^ME-SIGNER-FAILURE: ([a-z-]+)$", result.stderr, re.MULTILINE)
                   code = matches[0] if len(matches) == 1 and matches[0] in codes else "unclassified-child-failure"
-                  if operation in ("publish", "release") and code in {"subprocess-timeout", "unclassified-child-failure"}:
+                  if operation in ("publish", "release", "recover") and code in {"subprocess-timeout", "unclassified-child-failure"}:
                       code = "publication-outcome-unknown"
+                  # Only an explicit positive boundary proof from the pinned
+                  # child, on normal failure, may qualify a later retry. No
+                  # proof from a timeout, signal, malformed output or unknown
+                  # publication result. The following separately named step
+                  # becomes API-readable evidence for this exact run attempt.
+                  no_write = re.findall(r"^ME-SIGNER-NO-PUBLICATION: ([a-z-]+)$", result.stderr, re.MULTILINE)
+                  safe = {"observation-window-changed", "ci-readback-changed", "candidate-ci-proof-unavailable", "base-ci-proof-unavailable"}
+                  if operation == "recover":
+                      safe.add("no-qualified-recovery-action")
+                  if (result.returncode == 1 and len(no_write) == 1 and no_write[0] in safe
+                      and code in {"observation-window-changed", "ci-or-queue-refused", "guard-contract-refused"}
+                      and not re.search(r"^ME-SIGNER-PHASE: (?:push|readback)$", result.stderr, re.MULTILINE)):
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                          output.write("prepublication_refusal=true\n")
                   raise SystemExit(f"Signer {operation} failed: {code}; exit={result.returncode}; PR={pr}; merge={merge}")
               # Expose only fixed, validated identities to API-readable job logs.
               # Never print raw child stdout or let malformed post-publish output
@@ -188,7 +238,7 @@ jobs:
                   ):
                       raise ValueError("Invalid result identities")
               except (ValueError, KeyError, TypeError):
-                  code = "publication-outcome-unknown" if operation in ("publish", "release") else "invalid-preview-result"
+                  code = "publication-outcome-unknown" if operation in ("publish", "release", "recover") else "invalid-preview-result"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               report = dict(operation=operation, pr=int(pr), merge=merge, operator=pin,
                             old_guard=value["old_guard"], new_guard=value["new_guard"],
@@ -202,3 +252,7 @@ jobs:
                       f.write("- "+host+": `"+bundle+"`\n")
                   f.write("\nPublication is not installation. Observe both signed host statuses and full Main CI.\n")
           PY
+      - name: Qualified pre-publication refusal
+        if: ${{ failure() && steps.guard.outcome == 'failure' && steps.guard.outputs.prepublication_refusal == 'true' }}
+        shell: bash
+        run: printf '%s\n' 'Exact pinned signer refused before publication; only bounded revalidation is eligible.'
