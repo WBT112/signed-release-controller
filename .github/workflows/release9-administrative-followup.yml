@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       operation:
-        description: Release (validate and publish), stage only, preview only or legacy publish
+        description: Release, stage, typed failed-handler recovery, preview or legacy publish
         required: true
         default: preview
         type: choice
@@ -17,6 +17,7 @@ on:
           - publish
           - release
           - stage
+          - recover
       revision:
         description: Independently reviewed operator revision (stage only)
         required: false
@@ -27,7 +28,8 @@ concurrency:
   cancel-in-progress: false
 jobs:
   release:
-    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && inputs.operation != 'stage'
+    needs: stage
+    if: always() && !cancelled() && github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && ((inputs.operation == 'recover' && github.run_attempt == 1 && needs.stage.result == 'success') || (inputs.operation != 'stage' && inputs.operation != 'recover' && needs.stage.result == 'skipped'))
     environment: administrative-release
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -37,11 +39,12 @@ jobs:
         env:
           PROPOSAL: ${{ inputs.proposal }}
           OPERATION: ${{ inputs.operation }}
+          STAGED_COMMIT: ${{ needs.stage.outputs.commit }}
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
-          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_KEY || '' }}
-          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
+          ADMIN_SIGNING_KEY: ${{ (inputs.operation == 'publish' || inputs.operation == 'release' || inputs.operation == 'recover') && secrets.ADMIN_SIGNING_KEY || '' }}
+          ADMIN_SIGNING_PASSPHRASE: ${{ (inputs.operation == 'publish' || inputs.operation == 'release' || inputs.operation == 'recover') && secrets.ADMIN_SIGNING_PASSPHRASE || '' }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -148,14 +151,83 @@ jobs:
 
           for secret in ('SOURCE_READ_TOKEN','METADATA_WRITE_TOKEN'):
               need(bool(os.environ.get(secret)), 'Missing required repository secret: ' + secret)
+          def staged_members(git,expected):
+              allowed={'operator/admin-proposal.json'}
+              allowed.update('operator/bundle-'+h+'.zip' for h in HOSTS)
+              allowed.update('operator/host-component-sources-'+h+'.json' for h in HOSTS)
+              entries={}
+              raw=git('ls-tree','-r','-z',expected)
+              need(0<len(raw)<=4096 and raw.endswith(b'\0'),'Invalid staged recovery tree')
+              for row in raw[:-1].split(b'\0'):
+                  meta,name=row.decode('ascii').split('\t')
+                  mode,kind,sha=meta.split(' ')
+                  need(mode=='100644' and kind=='blob' and oid(sha) and name in allowed and name not in entries,
+                       'Unexpected staged recovery member')
+                  size=git('cat-file','-s',sha).decode('ascii').strip()
+                  need(size.isdecimal() and 0<int(size)<=(2000000 if name.endswith('.zip') else 8192),
+                       'Staged recovery member size differs')
+                  data=git('cat-file','blob',sha)
+                  need(len(data)==int(size) and hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==sha,
+                       'Staged recovery blob identity differs')
+                  entries[name]=data
+              need('operator/admin-proposal.json' in entries,'Missing staged recovery proposal')
+              return entries
+
+          def staged_proposal(incident, expected):
+              # Read only the exact private stage commit pinned by this run.
+              # Neither source credential nor signing key is passed to Git.
+              need(oid(incident) and oid(expected), 'Missing exact staged recovery commit')
+              with tempfile.TemporaryDirectory(prefix='staged-recovery-') as directory:
+                  bare=Path(directory)/'metadata.git'
+                  auth=base64.b64encode(('x-access-token:'+os.environ['METADATA_WRITE_TOKEN']).encode()).decode()
+                  mask(auth)
+                  env={'PATH':'/usr/bin:/bin','HOME':directory,'LC_ALL':'C',
+                       'GIT_TERMINAL_PROMPT':'0','GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':'/dev/null',
+                       'GIT_CONFIG_COUNT':'1','GIT_CONFIG_KEY_0':'http.https://github.com/.extraheader',
+                       'GIT_CONFIG_VALUE_0':'Authorization: Basic '+auth}
+                  subprocess.run(['/usr/bin/git','init','--bare','--template=',str(bare)],env=env,check=True,
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                  def git(*args):
+                      q=subprocess.run(['/usr/bin/git','--no-replace-objects','--git-dir='+str(bare),*args],
+                                       stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=60)
+                      need(q.returncode==0,'Staged recovery transport unavailable')
+                      return q.stdout
+                  req=urllib.request.Request('https://api.github.com/repos/'+META,headers={
+                      'Authorization':'Bearer '+os.environ['METADATA_WRITE_TOKEN'],
+                      'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28',
+                      'User-Agent':'administrative-release'})
+                  with opener.open(req,timeout=30) as response:
+                      raw=response.read(100001)
+                  need(len(raw)<=100000,'Metadata identity response too large')
+                  info=json.loads(raw)
+                  need(info.get('private') is True and info.get('full_name','').lower()==META.lower(),
+                       'Wrong private metadata repository')
+                  git('remote','add','origin','https://github.com/'+META+'.git')
+                  run=os.environ.get('GITHUB_RUN_ID','')
+                  need(re.fullmatch(r'[1-9][0-9]{0,19}',run) is not None
+                       and os.environ.get('GITHUB_RUN_ATTEMPT')=='1','Invalid recovery run identity')
+                  branch='refs/heads/mecfs-admin-proposal-'+incident+'-'+run
+                  git('fetch','--no-tags','--no-recurse-submodules','origin',branch+':refs/staged/recovery')
+                  need(git('rev-parse','--verify','refs/staged/recovery').decode().strip()==expected,
+                       'Staged recovery commit differs')
+                  need(git('ls-remote','--refs','origin',branch).decode().strip()==expected+'\t'+branch,
+                       'Staged recovery ref changed')
+                  return staged_members(git,expected)
+
           operation = os.environ['OPERATION']
-          need(operation in ('preview','publish','release'), 'Unknown operator choice')
+          need(operation in ('preview','publish','release','recover'), 'Unknown operator choice')
           need(operation=='preview' or bool(os.environ.get('ADMIN_SIGNING_KEY')), 'Missing admin signing key')
           ref = os.environ['PROPOSAL']
-          need(oid(ref), 'Use the full immutable proposal commit SHA')
+          need(oid(ref), 'Use the exact proposal or recovery incident identity')
           mask(ref)
-          proposal_obj = api('contents/operator/admin-proposal.json?ref=' + ref)
-          proposal_raw = blob(proposal_obj['sha'])
+          recovering=operation=='recover'
+          staged=staged_proposal(ref,os.environ.get('STAGED_COMMIT')) if recovering else None
+          if recovering:
+              operation='release'
+              proposal_raw=staged['operator/admin-proposal.json']
+          else:
+              proposal_obj = api('contents/operator/admin-proposal.json?ref=' + ref)
+              proposal_raw = blob(proposal_obj['sha'])
           p = json.loads(proposal_raw)
           def target_need(ok, reason):
               if not ok:
@@ -422,22 +494,59 @@ jobs:
               return changed
 
           def guard_inventory(files, tree_id):
+              # The caller supplies the authenticated enrolled predecessor archive,
+              # not the candidate's source or a requested projection version.
               frozen = ast.parse(files['scripts/ci_reuse.py'])
               defs = [n for n in frozen.body if isinstance(n,ast.Assign) and len(n.targets)==1
                       and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='GUARDS']
               need(len(defs)==1,'Missing enrolled guard definition')
               guards=ast.literal_eval(defs[0].value)
-              need(isinstance(guards,tuple) and guards and all(isinstance(g,str) and g for g in guards),
-                   'Invalid enrolled guard definition')
+              need(isinstance(guards,tuple) and guards and all(isinstance(g,str) and g and
+                   not g.startswith('/') and all(x not in ('','.','..') for x in g.split('/')) for g in guards)
+                   and len(set(guards))==len(guards),'Invalid enrolled guard definition')
+              versions=[n for n in frozen.body if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign))
+                        and any(isinstance(t,ast.Name) and t.id=='GUARD_POLICY_VERSION'
+                                for t in (n.targets if isinstance(n,ast.Assign) else [n.target]))]
+              need(not versions or (len(versions)==1 and isinstance(versions[0],ast.Assign)
+                   and len(versions[0].targets)==1),'Ambiguous enrolled guard version')
+              version=ast.literal_eval(versions[0].value) if versions else 1
+              need(type(version) is int and version in (1,2),'Unknown enrolled guard version')
+              entries={}
               selected={}
               for item in tree(tree_id,recursive=True):
                   n=item['path']
+                  if version==2:
+                      need(isinstance(n,str) and n not in entries and '\0' not in n and
+                           all(x not in ('','.','..') for x in n.split('/')) and oid(item['sha']) and
+                           (item['mode'],item['type']) in {('100644','blob'),('100755','blob'),('120000','blob'),('160000','commit'),('040000','tree')},
+                           'Malformed projected guard tree')
+                      entries[n]=(item['mode'],item['type'],item['sha'])
                   if any(n==g or n.startswith(g+'/') for g in guards):
                       need(n not in selected and oid(item['sha']), 'Ambiguous guard tree')
                       selected[n]=(item['mode'],item['type'],item['sha'])
               need(all(n in selected and selected[n][:2]==('100644','blob') for n in
                        (WORKFLOW_PATH,'scripts/ci_reuse.py')), 'Missing trusted guards')
-              return selected
+              if version==1:
+                  return selected
+              need({'.github','scripts/ci_reuse.py'}<=set(guards),'Missing projected guard roots')
+              children={'':[]}
+              for path,(mode,kind,identity) in entries.items():
+                  parent,_,name=path.rpartition('/')
+                  name=name.encode('utf-8',errors='strict')
+                  key=name+(b'/' if kind=='tree' else b'')
+                  raw=mode.lstrip('0').encode('ascii')+b' '+name+b'\0'+bytes.fromhex(identity)
+                  children.setdefault(parent,[]).append((key,raw))
+                  if kind=='tree':
+                      children.setdefault(path,[])
+              for path,rows in children.items():
+                  need(not path or entries.get(path,(None,None))[:2]==('040000','tree'),'Missing projected parent')
+                  raw=b''.join(row for _,row in sorted(rows))
+                  actual=hashlib.sha1(f'tree {len(raw)}\0'.encode('ascii')+raw,usedforsecurity=False).hexdigest()
+                  need(actual==(entries[path][2] if path else tree_id),'Incomplete projected guard tree')
+              templates=re.compile(r'[.]github/(?:ISSUE_TEMPLATE/[A-Za-z0-9_-]+[.]md|PULL_REQUEST_TEMPLATE[.]md)')
+              return {n:v for n,v in selected.items()
+                      if not (templates.fullmatch(n) and v[:2]==('100644','blob'))
+                      and not (n in {'.github','.github/ISSUE_TEMPLATE'} and v[:2]==('040000','tree'))}
 
           def guard_identity(files, tree_id):
               return digest(canonical(guard_inventory(files,tree_id)))
@@ -460,9 +569,7 @@ jobs:
                        and isinstance(row['component'],str)
                        and re.fullmatch(r'[a-z][a-z0-9_-]{0,95}',row['component'])
                        and row['component']!='receipt-issuer'
-                       and isinstance(row['file'],str)
-                       and (re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',row['file'])
-                            or (row['component'],row['file'])==('registry-fusion-unit','mecfs-writer-selection@.service'))
+                       and isinstance(row['file'],str) and re.fullmatch(r'[A-Za-z0-9_./-]{1,180}',row['file'])
                        and not row['file'].startswith('/') and str(PurePosixPath(row['file']))==row['file']
                        and not any(part in ('.','..') for part in PurePosixPath(row['file']).parts)
                        and (row['previous'] is None or hexdigest(row['previous']))
@@ -472,28 +579,222 @@ jobs:
                   identity=(row['component'],row['file'])
                   need(identity not in seen,'Duplicate component target')
                   seen.add(identity)
-              if any(row['component']=='registry-fusion-unit' for row in v['files']):
-                  exact={('controller',name) for name in (
-                      'overlay/maintenance_checkout.py','overlay/maintenance_repeatable.py',
-                      'overlay/maintenance_tick.py','overlay/maintenance_transaction.py',
-                      'overlay/maintenance_writer_client.py','protected_release_tick.py','manifest.json')}
-                  exact.add(('registry-fusion-unit','mecfs-writer-selection@.service'))
-                  unit=next(row for row in v['files'] if row['component']=='registry-fusion-unit')
-                  need(host=='mecfs-recherche01' and seen==exact
-                       and all(row['previous'] is not None for row in v['files'])
-                       and unit['previous']=='a576c2d048d5eb8a0a0bc6be595bab2e69dc839afeb3fdcfcfc8c754bc9cfdc8'
-                       and unit['sha256']=='c38802dc711cf6ed71aa96c920ec1648a020751b25c13172d3820456ddfd956b',
-                       'Unqualified registry fusion plan')
 
-          def checked_fusion_preimages(rows, observed, revision):
-              predecessors={(row['component'],row['file']):row['previous'] for row in rows}
-              components=observed.get('components',{})
-              need(components.get('writer-selection-unit')==predecessors[('registry-fusion-unit','mecfs-writer-selection@.service')]
-                   and components.get('controller')==predecessors[('controller','manifest.json')]
-                   and observed['native']['revision']==revision,
-                   'Signed registry fusion preimage differs')
+          def historical_source(value):
+              return isinstance(value,dict) and set(value)=={'archive','status'} and all(oid(v) for v in value.values())
 
-          def checked_host_component(raw, host, target, source_entries, mapping):
+          def reverse_handler_rows(before, after):
+              a={r['name']:r for r in before}
+              b={r['name']:r for r in after}
+              return bool(a) and len(a)==len(before)==len(b)==len(after) and set(a)==set(b) and all(
+                  old['kind']==new['kind']=='handler'
+                  and old['effect']==new['effect']=='restart'
+                  and old['previous'] is not None
+                  and new['sha256']==old['previous'] and new['previous']==old['sha256']
+                  and old['previous_mode']==old['mode']==new['previous_mode']==new['mode']=='0444'
+                  for name,old in a.items() for new in (b[name],))
+
+          def newest_selection_status(git, read_verified, *, tip, host, selection, now):
+              # Independent signer implementation: never execute candidate code.
+              # Git locates the last exact selection boundary; signatures and
+              # canonical host records, not Git search results, establish proof.
+              def read(commit_id):
+                  raw=read_verified(commit_id)
+                  v=json.loads(raw)
+                  need(raw==canonical(v) and v.get('host')==host
+                       and pos(v.get('observed_window')) and v['observed_window']<=now,
+                       'Invalid historical status order')
+                  return v
+              need(oid(tip),'Invalid historical status tip')
+              current=read(tip)
+              if current['selection']==selection:
+                  return tip
+              needle='"selection":'+canonical(selection).decode('ascii').strip()
+              boundary=git('log','--first-parent','--format=%H','--max-count=1',
+                   '--no-ext-diff','--no-textconv','-S'+needle,tip,'--','status.json').decode().strip()
+              need(oid(boundary),'Missing historical selection boundary')
+              parents=git('rev-list','--parents','-n1',boundary).decode().split()
+              need(len(parents)==2 and parents[0]==boundary and oid(parents[1]),
+                   'Nonlinear historical selection boundary')
+              parent=parents[1]
+              need(not git('rev-list','--first-parent','--min-parents=2','--max-count=1',tip,'^'+parent).strip(),
+                   'Nonlinear historical selection interval')
+              departed,previous=read(boundary),read(parent)
+              need(previous['selection']==selection
+                   and selection['sequence']<departed['selection']['sequence']<=current['selection']['sequence']
+                   and previous['observed_window']<=departed['observed_window']<=current['observed_window'],
+                   'Historical selection boundary differs')
+              return parent
+
+          def newest_historical_acceptance(commits, read_verified, *, host, selection, expected, now):
+              # No older convenient observation may hide a newer failed or
+              # unknown observation of the same predecessor generation.
+              window=now
+              for commit_id in commits:
+                  raw=read_verified(commit_id)
+                  v=json.loads(raw)
+                  need(raw==canonical(v) and v.get('host')==host
+                       and pos(v.get('observed_window')) and v['observed_window']<=window,
+                       'Invalid historical status order')
+                  window=v['observed_window']
+                  if v.get('selection')!=selection:
+                      continue
+                  need(v.get('recovery_candidate',{}).get('phase') not in ('health-failed','unknown','trust-broken'),
+                       'Historical predecessor has a newer failed or unknown observation')
+                  native=v.get('native') or {}
+                  tx=v.get('transaction')
+                  if (v.get('host_component',{}).get('phase')=='done'
+                      and native.get('ready') is True and v.get('cycle') in
+                      ('idle','applied','already-applied','registry-reconciled','recovery-done')
+                      and (tx is None or tx.get('phase')=='done') and 'action_required' not in v):
+                      need(commit_id==expected,'Historical acceptance superseded')
+                      return True
+              need(False,'Missing newest historical acceptance')
+
+          def historical_claim(archive, host):
+              raw=archive['manifest.json']
+              claim=json.loads(raw)
+              need(raw==canonical(claim)
+                   and set(claim)=={'version','repository_id','host','sequence','previous','bundle_sha256','archive_sha256','issued_at','expires_at'}
+                   and type(claim['version']) is int and claim['version']==1
+                   and type(claim['repository_id']) is int and claim['repository_id']==REPO_ID
+                   and claim['host']==host and pos(claim['sequence'])
+                   and pos(claim['issued_at']) and pos(claim['expires_at'])
+                   and 0<claim['expires_at']-claim['issued_at']<=86400
+                   and all(hexdigest(claim[k]) for k in ('previous','bundle_sha256','archive_sha256'))
+                   and digest(archive['bundle.zip'])==claim['archive_sha256'],
+                   'Historical component archive identity differs')
+              return claim
+
+          def historical_handler_observations(git, read_archive, read_status, *, host, archive_tip, status_tip, current_claim, now):
+              # Independently walk the actual linear administrative branch,
+              # verifying every archive and latest exact signed status. The
+              # caller's per-member map is never a search input.
+              cursor,claim=archive_tip,current_claim
+              while True:
+                  for _ in range(16):
+                      parents=git('rev-list','--parents','-n1',cursor).decode().split()
+                      need(len(parents)==2 and parents[0]==cursor and oid(parents[1]),
+                           'Nonlinear or incomplete historical component chain')
+                      cursor=parents[1]
+                      archive=read_archive(cursor)
+                      prior=historical_claim(archive,host)
+                      if all(prior[n]==claim[n] for n in ('sequence','previous','bundle_sha256','archive_sha256')):
+                          continue
+                      need(prior['sequence']+1==claim['sequence'] and prior['bundle_sha256']==claim['previous'],
+                           'Historical component selection chain differs')
+                      break
+                  else:
+                      need(False,'Too many reissued component envelopes')
+                  selected={'sequence':prior['sequence'],'bundle':prior['bundle_sha256'],'previous':prior['previous']}
+                  status_id=newest_selection_status(git,lambda c:read_status(c)['status.json'],
+                       tip=status_tip,host=host,selection=selected,now=now)
+                  yield cursor,status_id,archive,read_status(status_id)
+                  claim=prior
+
+          def accepted_handler_compensation(host, older, newer, old_files, new_files):
+              if HOST_COMPONENT not in old_files or HOST_COMPONENT not in new_files:
+                  return False
+              old,new=older['selection'],newer['selection']
+              original=json.loads(old_files[HOST_COMPONENT])
+              restored=json.loads(new_files[HOST_COMPONENT])
+              if not (new['sequence']==old['sequence']+1 and new['previous']==old['bundle']
+                      and original['host']==restored['host']==host
+                      and original['sequence']==old['sequence'] and original['previous_slot']==old['previous']
+                      and restored['sequence']==new['sequence'] and restored['previous_slot']==new['previous']
+                      and reverse_handler_rows(original['targets'],restored['targets'])):
+                  return False
+              operation=digest(old_files[HOST_COMPONENT])
+              failure=older.get('recovery_candidate',{})
+              if not (failure.get('operation')==operation and failure.get('revision')==original['source_revision']
+                      and failure.get('tree')==original['source_tree'] and failure.get('phase')=='health-failed'):
+                  return False
+              incident=digest(canonical({'kind':'failed-handler-rollback-v1','host':host,
+                   'sequence':old['sequence'],'bundle':old['bundle'],'operation':operation}))[:40]
+              plan=digest(new_files[HOST_COMPONENT])
+              checkpoint=digest(canonical({'kind':'failed-handler-completion-v1','host':host,
+                   'incident':incident,'selection':new,'plan':plan}))
+              return newer.get('recovery_candidate')=={'operation':plan,'revision':restored['source_revision'],
+                   'tree':restored['source_tree'],'phase':'done','checkpoint':checkpoint}
+
+          def checked_historical_handlers(mapping, before, after, *, host, selection, history, now):
+              # The source map is not authority: the history iterator must
+              # authenticate every intervening archive and latest status.
+              need(HOST_COMPONENT in before and HOST_COMPONENT in after and RECOVERY not in before and RECOVERY not in after,
+                   'Historical rollback cannot replace an open journal')
+              original=json.loads(before[HOST_COMPONENT])
+              target=json.loads(after[HOST_COMPONENT])
+              need(reverse_handler_rows(original['targets'],target['targets']),
+                   'Historical rollback does not bind complete failed preimages')
+              restored={r['name']:r for r in target['targets']}
+              need(set(mapping)=={'handler/'+n for n in restored}
+                   and all(historical_source(v) for v in mapping.values()),
+                   'Historical sources must bind every member to accepted history')
+              need(all(before.get(n)==after.get(n) for n in set(before)|set(after)
+                       if n not in (HOST_COMPONENT,REGISTRY,'manifest.json')),
+                   'Historical rollback contains unrelated changes')
+              missing=set(restored)
+              newer,newer_status,window=before,None,now
+              for archive_id,status_id,archive,observed in history:
+                  need(oid(archive_id) and oid(status_id),'Invalid historical component reference')
+                  claim=historical_claim(archive,host)
+                  need(claim['sequence']+1==selection['sequence'] and claim['bundle_sha256']==selection['previous'],
+                       'Historical component selection chain differs')
+                  selection={'sequence':claim['sequence'],'bundle':claim['bundle_sha256'],'previous':claim['previous']}
+                  old=archive_members(archive['bundle.zip'],claim['bundle_sha256'])
+                  value=json.loads(observed['status.json'])
+                  accepted=stable_status(observed['status.json'],host=host,selection=selection,
+                       now=value['observed_window'],prior_files=old)
+                  tx=accepted.get('transaction')
+                  phase=accepted.get('recovery_candidate',{}).get('phase','done')
+                  need(0<accepted['observed_window']<=window
+                       and RECOVERY not in old
+                       and (tx is None or tx.get('phase')=='done')
+                       and phase in ('done','health-failed')
+                       and accepted.get('host_component',{}).get('phase','done')=='done'
+                       and accepted.get('recovery',{}).get('state','done')=='done',
+                       'Historical component effect is not accepted')
+                  need(all(newer.get(n)==old.get(n) for n in set(newer)|set(old)
+                           if n not in (HOST_COMPONENT,REGISTRY,'manifest.json')),
+                       'Historical component runtime closure differs')
+                  markers=[enrolled_policy(f,host) for f in (newer,old)]
+                  if host=='mcfeuer-wsl':
+                      for marker in markers:
+                          marker['baseline'].pop('slot')
+                  need(markers[0]==markers[1],'Historical component registry boundary differs')
+                  rows=[]
+                  if HOST_COMPONENT in old:
+                      raw=old[HOST_COMPONENT]
+                      prior=json.loads(raw)
+                      need(raw==canonical(prior) and prior['host']==host and prior['sequence']==claim['sequence']
+                           and prior['previous_slot']==claim['previous'],'Historical host plan identity differs')
+                      rows=prior['targets']
+                      identities={(r['kind'],r['name']) for r in rows}
+                      need(len(identities)==len(rows),'Duplicate historical component target')
+                  if phase=='health-failed':
+                      need(newer_status is not None
+                           and accepted_handler_compensation(host,accepted,newer_status,old,newer)
+                           and not (missing & {r['name'] for r in rows}),
+                           'Historical component failure has no accepted compensation')
+                      newer,newer_status,window=old,accepted,accepted['observed_window']
+                      continue
+                  for n in sorted(missing):
+                      touches=[r for r in rows if r['name']==n]
+                      if not touches:
+                          continue
+                      donor=next((r for r in touches if r['kind']=='handler'),None)
+                      need(donor is not None and donor['effect']=='restart'
+                           and all(donor[k]==restored[n][k] for k in ('sha256','content','mode','owner','group')),
+                           'Newest historical handler member is incompatible')
+                      need(mapping['handler/'+n]=={'archive':archive_id,'status':status_id},
+                           'Historical handler member acceptance superseded')
+                      missing.remove(n)
+                  if not missing:
+                      return True
+                  newer,newer_status,window=old,accepted,accepted['observed_window']
+              need(False,'Incomplete accepted handler history')
+
+          def checked_host_component(raw, host, target, source_entries, mapping, *, allow_historical=False):
               # The proposal commit binds this reserved V2 manifest and its
               # exact source mapping. No candidate code executes in the signer.
               need(0<len(raw)<=2_000_000,'Invalid host component manifest size')
@@ -550,10 +851,13 @@ jobs:
                   else:
                       need(row['resources'] is None and identity in mapping,'Missing reviewed host source')
                       source=mapping[identity]
-                      e=source_entries.get(source,{})
-                      need(isinstance(source,str) and source.startswith(('infrastructure/','scripts/'))
-                           and e.get('type')=='blob' and e.get('mode')=='100644' and oid(e['sha'])
-                           and content==blob(e['sha']),'Host payload differs from tested source')
+                      if historical_source(source):
+                          need(allow_historical and kind=='handler','Historical source requires independent recovery proof')
+                      else:
+                          e=source_entries.get(source,{}) if isinstance(source,str) else {}
+                          need(isinstance(source,str) and source.startswith(('infrastructure/','scripts/'))
+                               and e.get('type')=='blob' and e.get('mode')=='100644' and oid(e['sha'])
+                               and content==blob(e['sha']),'Host payload differs from tested source')
                       sources.add(identity)
                       if kind=='handler':
                           compile(content,name+'.py','exec',dont_inherit=True)
@@ -607,7 +911,7 @@ jobs:
                    'Recovery cannot change other slot content')
               return v
 
-          def validate_followup(before, after, *, host, target, source_entries, host_sources=None):
+          def validate_followup(before, after, *, host, target, source_entries, host_sources=None, historical_verified=False):
               relay='infrastructure/dev-relay-enrollment.md'
               retired_relay=host=='mecfs-recherche01' and relay in before and relay not in after
               if retired_relay:
@@ -627,19 +931,6 @@ jobs:
                   # Recheck new native controller payloads against exact
                   # regular reviewed Main blobs, independent of stage input.
                   rows=json.loads(after[COMPONENT])['files']
-                  if any(row['component']=='registry-fusion-unit' for row in rows):
-                      # For this exact installed host profile all eight targets
-                      # are byte-identical to their canonical reviewed Main blobs.
-                      for row in rows:
-                          name=row['file']
-                          path=('mecfs/'+name.removeprefix('overlay/') if name.startswith('overlay/')
-                                else 'infrastructure/native-controller/registry-fusion/'+name)
-                          e=source_entries.get(path,{})
-                          raw=base64.b64decode(row['content'],validate=True)
-                          oid_value=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
-                          need(e.get('mode')=='100644' and e.get('type')=='blob'
-                               and e.get('sha')==oid_value and blob(oid_value)==raw,
-                               'Registry fusion payload differs from verified Main')
                   if any(row['component']=='controller' for row in rows):
                       candidates={e['sha'] for name,e in source_entries.items()
                           if name.startswith(('infrastructure/','scripts/')) and e.get('mode')=='100644'
@@ -694,7 +985,7 @@ jobs:
               elif HOST_COMPONENT in after:
                   need(before.get(HOST_COMPONENT)!=after[HOST_COMPONENT] and isinstance(host_sources,dict),
                        'Host component plan must bind fresh generation and source map')
-                  checked_host_component(after[HOST_COMPONENT],host,target,source_entries,host_sources)
+                  checked_host_component(after[HOST_COMPONENT],host,target,source_entries,host_sources,allow_historical=historical_verified)
               else:
                   need(host_sources is None,'Unexpected host source mapping')
               changes=[]
@@ -757,6 +1048,53 @@ jobs:
                            'Prior recovery is not observed complete')
               return v
 
+          def failed_handler_binding(incident, host, status, before, after):
+              candidate=status.get('recovery_candidate',{})
+              selection=status['selection']
+              if candidate.get('phase')!='health-failed' or HOST_COMPONENT not in before:
+                  return False
+              original=before[HOST_COMPONENT]
+              operation=digest(original)
+              expected=digest(canonical({'kind':'failed-handler-rollback-v1','host':host,
+                   'sequence':selection['sequence'],'bundle':selection['bundle'],'operation':operation}))[:40]
+              if expected!=incident:
+                  return False
+              need(candidate.get('operation')==operation and status.get('host_component')=={'plan':operation,'phase':'done'},
+                   'Recovery incident no longer has terminal failed handler proof')
+              need(HOST_COMPONENT in after and RECOVERY not in after and RECOVERY not in before,
+                   'Recovery cannot replace an open journal')
+              prior=json.loads(original)
+              target=json.loads(after[HOST_COMPONENT])
+              a,b=prior['targets'],target['targets']
+              need(candidate.get('revision')==prior['source_revision'] and candidate.get('tree')==prior['source_tree']
+                   and reverse_handler_rows(a,b),
+                   'Recovery target is not the accepted handler preimage')
+              need(all(before.get(n)==after.get(n) for n in set(before)|set(after)
+                       if n not in (HOST_COMPONENT,REGISTRY,'manifest.json')),
+                   'Recovery contains unrelated host changes')
+              return True
+
+          def ap2_reconcile_binding(incident, host, status, intent):
+              if host!='mecfs-recherche01' or intent is None or intent.get('lane')!='ap2':
+                  return False
+              selected=status['selection']
+              expected=digest(canonical({'kind':'ap2-reconcile-v1','host':host,
+                   'sequence':selected['sequence'],'bundle':selected['bundle'],
+                   'operation':intent['operation']}))[:40]
+              if expected!=incident:
+                  return False
+              candidate=status.get('recovery_candidate',{})
+              component=status.get('host_component') or {}
+              native=status.get('native') or {}
+              need(native.get('ready') is not True and 'recovery' not in status
+                   and (not component or component.get('phase')=='done' and component.get('plan')!=intent['operation'])
+                   and candidate.get('phase') in ('partial','installed')
+                   and all(candidate.get(k)==intent[k] for k in ('operation','revision','tree','checkpoint'))
+                   and intent['action']=='reconcile' and intent['operation']==intent['plan']
+                   and intent['sequence']==selected['sequence']+1 and intent['previous']==selected['bundle'],
+                   'AP2 recovery incident no longer binds original native transaction')
+              return True
+
           def review_changes(after, changes):
               details=list(changes)
               if COMPONENT in changes and COMPONENT in after:
@@ -768,22 +1106,29 @@ jobs:
               return details
 
           source_entries={e['path']:e for e in tree(p['tree'],recursive=True)}
-          proposal_entries=tree(commit(ref)['tree']['sha'],recursive=True)
+          proposal_entries=None if recovering else tree(commit(ref)['tree']['sha'],recursive=True)
+          def proposal_file(name):
+              return staged[name] if recovering else blob(entry(proposal_entries,name,'blob'))
           archives={}
           reviewed={}
           host_sources={}
           for host,target in p['targets'].items():
-              archive=blob(entry(proposal_entries,'operator/bundle-'+host+'.zip','blob'))
+              archive=proposal_file('operator/bundle-'+host+'.zip')
               need(digest(archive)==target['archive_sha256'],'Wrong reviewed archive digest')
               reviewed[host]=archive_members(archive,target['bundle'])
               checked_component(reviewed[host].get(COMPONENT),host,target,historical=True)
               archives[host]=archive
               if HOST_COMPONENT in reviewed[host] and RECOVERY not in reviewed[host]:
-                  source_raw=blob(entry(proposal_entries,'operator/host-component-sources-'+host+'.json','blob'))
+                  source_raw=proposal_file('operator/host-component-sources-'+host+'.json')
                   mapping=json.loads(source_raw)
                   need(isinstance(mapping,dict) and canonical(mapping)==source_raw,'Noncanonical host source mapping')
                   host_sources[host]=mapping
-                  checked_host_component(reviewed[host][HOST_COMPONENT],host,target,source_entries,mapping)
+                  checked_host_component(reviewed[host][HOST_COMPONENT],host,target,source_entries,mapping,allow_historical=True)
+          if recovering:
+              need(set(staged)=={'operator/admin-proposal.json',
+                   *('operator/bundle-'+h+'.zip' for h in archives),
+                   *('operator/host-component-sources-'+h+'.json' for h in host_sources)},
+                   'Staged recovery inventory differs from exact proposal')
           print('PASS exact reviewed V9 archives and full Main CI')
           os.umask(0o077)
           with tempfile.TemporaryDirectory(prefix='admin-release-') as tmp:
@@ -828,6 +1173,7 @@ jobs:
               decisions={}
               previous_files={}
               predecessor_selections={}
+              recovery_matches=[]
               for host,(suffix,public) in HOSTS.items():
                   expected=p['targets'].get(host)
                   archive=archives.get(host)
@@ -838,6 +1184,7 @@ jobs:
                   need(verify_sig(tmp,raw,result['result.sig'],public,RESULT_NAMESPACE),'Host selection signature refused')
                   state=json.loads(raw)
                   need(raw==canonical(state),'Noncanonical host selection')
+                  old_tip=tip(update_name)
                   old=read_tree(update_name,('manifest.json','manifest.sig','bundle.zip'))
                   old_raw=old['manifest.json']
                   need(verify_sig(tmp,old_raw,old['manifest.sig'],ADMIN_PUBLIC,UPDATE_NAMESPACE),'Prior admin update signature refused')
@@ -862,6 +1209,7 @@ jobs:
                           prior_selection={'sequence':pm['sequence'],'bundle':pm['bundle_sha256'],'previous':pm['previous']}
                           if all(prior_selection[k]==v for k,v in predecessor_selection.items()):
                               old=predecessor
+                              old_tip=parent
                               break
                           need(prior_selection==last and pm['archive_sha256']==old_m['archive_sha256'],'Unrelated update in predecessor chain')
                       else:
@@ -870,22 +1218,78 @@ jobs:
                   previous_files[host]=before
                   previous_claim=json.loads(old['manifest.json'])
                   predecessor_selections[host]={'sequence':previous_claim['sequence'],'bundle':previous_claim['bundle_sha256'],'previous':previous_claim['previous']}
+                  historical_verified=False
+                  mapping=host_sources.get(host)
+                  if mapping and any(historical_source(v) for v in mapping.values()):
+                      need(all(historical_source(v) for v in mapping.values()),
+                           'Historical sources must bind every member to accepted history')
+                      def read_history_archive(commit_id):
+                          archived=read_tree(update_name,('manifest.json','manifest.sig','bundle.zip'),ref_override=commit_id)
+                          need(verify_sig(tmp,archived['manifest.json'],archived['manifest.sig'],ADMIN_PUBLIC,UPDATE_NAMESPACE),
+                               'Historical archive signature refused')
+                          return archived
+                      def read_history_status(commit_id):
+                          row=read_tree(STATUS_BRANCHES[host],('status.json','status.sig'),ref_override=commit_id)
+                          need(verify_sig(tmp,row['status.json'],row['status.sig'],public,'mecfs-infra-host-status-v1'),
+                               'Historical status signature refused')
+                          return row
+                      history_tip=tip(STATUS_BRANCHES[host])
+                      base_status_id=newest_selection_status(git,lambda c:read_history_status(c)['status.json'],
+                           tip=history_tip,host=host,selection=predecessor_selections[host],now=now)
+                      base_raw=read_history_status(base_status_id)['status.json']
+                      base_window=json.loads(base_raw)['observed_window']
+                      failed=stable_status(base_raw,host=host,selection=predecessor_selections[host],
+                           now=base_window,prior_files=before)
+                      incident=digest(canonical({'kind':'failed-handler-rollback-v1','host':host,
+                           'sequence':failed['selection']['sequence'],'bundle':failed['selection']['bundle'],
+                           'operation':digest(before[HOST_COMPONENT])}))[:40]
+                      need(failed_handler_binding(incident,host,failed,before,reviewed[host]),
+                           'Historical rollback lacks terminal failure')
+                      history=historical_handler_observations(git,read_history_archive,read_history_status,
+                           host=host,archive_tip=old_tip,status_tip=history_tip,current_claim=historical_claim(old,host),now=now)
+                      historical_verified=checked_historical_handlers(mapping,before,reviewed[host],host=host,
+                           selection=predecessor_selections[host],history=history,now=base_window)
+                      # Received/selected is exact signed archive readback,
+                      # not a new effect. Retain the original incident binding
+                      # even after current status has advanced to the successor.
+                      if recovering and decision!='publish':
+                          need(incident==ref,'Exact historical recovery incident differs')
+                          recovery_matches.append(host)
+                  # A received/selected AP2 update is an exact independently
+                  # signed archive, not authority to execute a new effect.
+                  # Rebind its original incident to the verified predecessor
+                  # even if live status has already advanced or recovered.
+                  if recovering and decision in ('received','selected') and RECOVERY in reviewed[host]:
+                      intent=checked_recovery(reviewed[host][RECOVERY],before,reviewed[host],host,expected)
+                      if intent['lane']=='ap2':
+                          predecessor=predecessor_selections[host]
+                          incident=digest(canonical({'kind':'ap2-reconcile-v1','host':host,
+                               'sequence':predecessor['sequence'],'bundle':predecessor['bundle'],
+                               'operation':intent['operation']}))[:40]
+                          need(incident==ref,'Exact AP2 recovery incident differs')
+                          recovery_matches.append(host)
                   if decision=='publish':
                       status=read_tree(STATUS_BRANCHES[host],('status.json','status.sig'))
                       need(verify_sig(tmp,status['status.json'],status['status.sig'],public,'mecfs-infra-host-status-v1'),'Host status signature refused')
                       next_recovery=reviewed[host].get(RECOVERY)
                       intent=checked_recovery(next_recovery,before,reviewed[host],host,expected) if next_recovery is not None else None
-                      observed=stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
-                      if before.get(COMPONENT)!=reviewed[host].get(COMPONENT) and COMPONENT in reviewed[host]:
-                          rows=json.loads(reviewed[host][COMPONENT])['files']
-                          if any(row['component']=='registry-fusion-unit' for row in rows):
-                              checked_fusion_preimages(rows,observed,p['revision'])
+                      observed_status=stable_status(status['status.json'],host=host,selection=selected,now=now,prior_files=before,recovery_intent=intent)
+                      if historical_verified:
+                          incident=digest(canonical({'kind':'failed-handler-rollback-v1','host':host,
+                               'sequence':selected['sequence'],'bundle':selected['bundle'],
+                               'operation':digest(before[HOST_COMPONENT])}))[:40]
+                          need(0<=now-observed_status['observed_window']<900
+                               and failed_handler_binding(incident,host,observed_status,before,reviewed[host]),
+                               'Historical rollback lacks fresh terminal failure')
+                      if recovering and (failed_handler_binding(ref,host,observed_status,before,reviewed[host]) or ap2_reconcile_binding(ref,host,observed_status,intent)):
+                          need(0<=now-observed_status['observed_window']<900,'Recovery failure observation stale')
+                          recovery_matches.append(host)
                       if intent is not None and intent['lane']=='ap2':
                           historical=commit(intent['revision'])
                           need(historical.get('sha')==intent['revision'] and historical.get('tree',{}).get('sha')==intent['tree'],
                                'AP2 recovery historical source differs')
                   if expected is not None:
-                      changes=validate_followup(before,reviewed[host],host=host,target=expected,source_entries=source_entries,host_sources=host_sources.get(host))
+                      changes=validate_followup(before,reviewed[host],host=host,target=expected,source_entries=source_entries,host_sources=host_sources.get(host),historical_verified=historical_verified)
                       need(bool(changes),'No actual follow-up changes')
                       changes=review_changes(reviewed[host],changes)
                   else:
@@ -895,6 +1299,14 @@ jobs:
               # Repeated selected targets compare equal to their own archive.
               # The proposal still binds the paired target identities.
               policy_changed=paired_enrollment(previous_files,proposed_files,p['targets'],source_entries,predecessor_selections)
+              if recovering:
+                  need(len(recovery_matches)==1 and not policy_changed,'Exact recovery incident changed')
+                  for h in set(p['targets'])-set(recovery_matches):
+                      need(all(previous_files[h].get(n)==proposed_files[h].get(n)
+                               for n in set(previous_files[h])|set(proposed_files[h])
+                               if n not in (REGISTRY,'manifest.json')
+                               and not (n in (HOST_COMPONENT,RECOVERY) and n not in proposed_files[h])),
+                           'Recovery pair contains other effects')
               recovery_hosts=[h for h in p['targets'] if RECOVERY in proposed_files[h]]
               if recovery_hosts:
                   need(len(recovery_hosts)==1 and not policy_changed,'Recovery must be isolated')
@@ -953,17 +1365,21 @@ jobs:
           PY
 
   stage:
-    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && inputs.operation == 'stage'
+    if: github.repository_id == '1493911831' && github.ref == 'refs/heads/main' && github.actor_id == '98946003' && (inputs.operation == 'stage' || (inputs.operation == 'recover' && github.run_attempt == 1))
     environment: administrative-release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      commit: ${{ steps.prepare.outputs.commit }}
     steps:
       - name: Stage unsigned proposal in private transport
+        id: prepare
         shell: bash
         env:
           PROPOSAL: ${{ inputs.proposal }}
+          OPERATION: ${{ inputs.operation }}
           EXPECTED_REVISION: ${{ inputs.revision }}
-          TOOL_REVISION: "144002927552fef037faee8d07d8356213277257"
+          TOOL_REVISION: "36d3101677d2818bd5f32565d2d48e3648194550"
           RELEASE_CONFIG: ${{ secrets.RELEASE_CONFIG }}
           SOURCE_READ_TOKEN: ${{ secrets.SOURCE_READ_TOKEN }}
           METADATA_WRITE_TOKEN: ${{ secrets.METADATA_WRITE_TOKEN }}
@@ -983,7 +1399,8 @@ jobs:
           SHA = re.compile(r"[0-9a-f]{40}")
           HOSTS = ("mcfeuer-wsl", "mecfs-recherche01")
           REQUEST = "operator/admin-stage-request.json"
-          FILES = {"operator/admin-proposal.json", *("operator/bundle-" + h + ".zip" for h in HOSTS)}
+          FILES = {"operator/admin-proposal.json", *("operator/bundle-" + h + ".zip" for h in HOSTS),
+                   *("operator/host-component-sources-" + h + ".json" for h in HOSTS)}
 
           def need(ok):
               if not ok:
@@ -991,6 +1408,24 @@ jobs:
 
           def oid(v):
               return isinstance(v, str) and SHA.fullmatch(v) is not None
+
+          def metadata_history_read(args):
+              # Only the existing immutable status locator and linearity check.
+              # Neither form can select an executable diff or arbitrary path.
+              if len(args)==10 and tuple(args[:6])==(
+                  "log", "--first-parent", "--format=%H", "--max-count=1",
+                  "--no-ext-diff", "--no-textconv",
+              ):
+                  return (
+                      re.fullmatch(r'-S"selection":\{"bundle":"[0-9a-f]{64}","previous":"[0-9a-f]{64}","sequence":[1-9][0-9]{0,15}\}',args[6]) is not None
+                      and oid(args[7]) and tuple(args[8:])==("--","status.json")
+                  )
+              return (
+                  len(args)==6 and tuple(args[:4])==(
+                      "rev-list","--first-parent","--min-parents=2","--max-count=1",
+                  )
+                  and oid(args[4]) and args[5].startswith("^") and oid(args[5][1:])
+              )
 
           def private_metadata(repo, token):
               class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1054,29 +1489,32 @@ jobs:
                       need(git(tools, "rev-parse", "FETCH_HEAD").decode().strip() == commit)
                   fetch_source(pin)
                   git(tools, "checkout", "--detach", pin)
-                  fetch_source(request_commit)
-                  row = git(tools, "ls-tree", "-z", request_commit, "--", REQUEST)
-                  match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t" + REQUEST.encode() + rb"\0", row)
-                  need(match is not None)
-                  blob = match[1].decode()
-                  need(0 < int(git(tools, "cat-file", "-s", blob)) <= 2_000_000)
-                  raw = git(tools, "cat-file", "blob", blob)
-                  # Import only the independently reviewed pinned checkout, never the request commit.
                   sys.path.insert(0, str(tools))
                   from infrastructure import admin_stage
                   from infrastructure.mailbox import Mailbox
                   from scripts.ci_queue_http import ReadAPI
-                  request = admin_stage.parse(raw)
-                  changes = request.get("changes")
-                  need(isinstance(changes, dict) and set(changes) in (
-                      {"component_plan", "component_sources"},
-                      {"component_plan", "component_sources", "controller_predecessor"},
-                      {"recovery_requests"}))
-                  fetch_source(request["ci"]["revision"])
+                  operation = os.environ["OPERATION"]
+                  need(operation in {"stage", "recover"})
+                  request = None
+                  if operation == "stage":
+                      fetch_source(request_commit)
+                      row = git(tools, "ls-tree", "-z", request_commit, "--", REQUEST)
+                      match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\t" + REQUEST.encode() + rb"\0", row)
+                      need(match is not None)
+                      blob = match[1].decode()
+                      need(0 < int(git(tools, "cat-file", "-s", blob)) <= 2_000_000)
+                      raw = git(tools, "cat-file", "blob", blob)
+                      request = admin_stage.parse(raw)
+                      changes = request.get("changes")
+                      need(isinstance(changes, dict) and set(changes) in (
+                          {"component_plan", "component_sources"},
+                          {"component_plan", "component_sources", "controller_predecessor"},
+                          {"recovery_requests"}, {"failed_handler_rollback"}))
                   metadata = checkout("metadata", meta)
                   def metadata_git(*args, data=None):
                       # The existing metadata credential is used only by the fixed Git port.
-                      need(args[0] in {"fetch", "rev-parse", "ls-tree", "cat-file"})
+                      need(args and (args[0] in {"fetch", "rev-parse", "ls-tree", "cat-file"}
+                                     or metadata_history_read(args)))
                       return git(metadata, *args, data=data,
                                  token=metadata_token if args[0] == "fetch" else None)
                   allowed = {}
@@ -1094,19 +1532,37 @@ jobs:
                   admin.chmod(0o600)
                   # All actual predecessor, CI, component, scope and signature checks are
                   # performed by the existing unprivileged builder.
+                  api = ReadAPI(source_token, timeout=120, cache_immutable=True)
+                  mailbox = Mailbox(metadata_git)
+                  now = int(time.time())
+                  if operation == "recover":
+                      request = admin_stage.wait_failed_handler_request(
+                          request_commit, mailbox=mailbox, host_allowed=allowed, api=api)
+                      now = int(time.time())
+                  fetch_source(request["ci"]["revision"])
+                  api = api.fresh_window(timeout=120)
                   files = admin_stage.stage(
-                      request, repo=tools, mailbox=Mailbox(metadata_git),
-                      api=ReadAPI(source_token, timeout=120, cache_immutable=True),
-                      now=int(time.time()), host_allowed=allowed, admin_allowed=admin)
+                      request, repo=tools, mailbox=mailbox, api=api,
+                      now=now, host_allowed=allowed, admin_allowed=admin,
+                      incident=request_commit if operation == "recover" else None)
                   need(set(files) <= FILES and "operator/admin-proposal.json" in files and len(files) >= 2)
-                  publish_proposal(git, metadata, metadata_token, request_commit, files)
+                  run = os.environ.get("GITHUB_RUN_ID", "") if operation == "recover" else None
+                  if operation == "recover":
+                      need(re.fullmatch(r"[1-9][0-9]{0,19}", run) is not None
+                           and os.environ.get("GITHUB_RUN_ATTEMPT") == "1")
+                  staged = publish_proposal(git, metadata, metadata_token, request_commit, files, run=run)
+                  if operation == "recover":
+                      need(oid(staged))
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="ascii") as output:
+                          output.write("commit=" + staged + "\n")
 
 
-          def publish_proposal(git, metadata, metadata_token, request_commit, files):
+          def publish_proposal(git, metadata, metadata_token, request_commit, files, *, run=None):
               need(oid(request_commit) and set(files) <= FILES and "operator/admin-proposal.json" in files and len(files) >= 2)
               # The signer repository is public. No package bytes, artifacts or raw
               # diagnostics may leave the existing private metadata repository.
-              branch = "refs/heads/mecfs-admin-proposal-" + request_commit
+              need(run is None or re.fullmatch(r"[1-9][0-9]{0,19}", run) is not None)
+              branch = "refs/heads/mecfs-admin-proposal-" + request_commit + ("-" + run if run else "")
               entries = []
               for name, data in sorted(files.items()):
                   need(isinstance(data, bytes) and 0 < len(data) <= 2_000_000)
@@ -1125,7 +1581,8 @@ jobs:
               git(metadata, "push", "--force-with-lease=" + branch + ":", "origin",
                   commit + ":" + branch, token=metadata_token)
               need(git(metadata, "ls-remote", "--refs", "origin", branch, token=metadata_token).decode().strip() == commit + "\t" + branch)
-              print("PASS unsigned proposal staged in private transport; independent preview required")
+              print("PASS unsigned proposal staged in private transport; independent signing review required")
+              return commit
 
 
           if __name__ == "__main__":
