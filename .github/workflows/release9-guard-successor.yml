@@ -64,6 +64,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json, os, re, subprocess, tempfile
+          from contextlib import contextmanager
           from pathlib import Path
 
           def need(ok, message):
@@ -88,7 +89,21 @@ jobs:
           need(cfg["source_repository_id"] == 1483307280, "Wrong source repository")
           need(all(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", r) for r in (src, meta)), "Invalid repository configuration")
 
-          with tempfile.TemporaryDirectory(prefix="guard-successor-") as directory:
+          child_entered = False
+
+          @contextmanager
+          def before_child_guard():
+              # Setup uses only local files and read-only source fetches.
+              # A failed child start or interrupted child is NOT this case.
+              try:
+                  yield
+              except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, SystemExit):
+                  if not child_entered and expected == pin:
+                      with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                          output.write("terminal_no_publication=true\n")
+                  raise
+
+          with tempfile.TemporaryDirectory(prefix="guard-successor-") as directory, before_child_guard():
               root = Path(directory)
               # No Git process needs both repository credentials or the admin key.
               common = {"PATH": "/usr/bin:/bin", "HOME": str(root), "LC_ALL": "C.UTF-8",
@@ -182,6 +197,47 @@ jobs:
                       if re.fullmatch(r"ME-SIGNER-(?:RETRY: (?:observation-window-changed|ci-readback-changed|candidate-ci-proof-unavailable|base-ci-proof-unavailable) attempt=[0-9]+ elapsed=[0-9]+s|PHASE: (?:prepare|pre-sign-check|sign|pre-push-check|push|readback)|OBSERVATION: attempt=[0-9]+ (?:host=unknown|host=(?:mcfeuer-wsl|mecfs-recherche01) window=[0-9]+ checked_at=[0-9]+))", line):
                           print(line)
 
+              def terminal_child_effect(result):
+                  # This private protocol is independent of the legacy retry
+                  # reason. Never print the private mailbox commit identities.
+                  if result.returncode not in (0, 1):
+                      return None
+                  lines = result.stderr.splitlines()
+                  markers = [line for line in lines if line.startswith("ME-SIGNER-EFFECT:")]
+                  if len(markers) != 1 or not markers[0].startswith("ME-SIGNER-EFFECT: "):
+                      return None
+                  pin = os.environ.get("TOOL_REVISION", "")
+                  if not re.fullmatch(r"[a-f0-9]{40}", pin) or os.environ.get("EXPECTED_REVISION") != pin:
+                      return None
+                  markers = [markers[0].removeprefix("ME-SIGNER-EFFECT: ")]
+                  phases = [line.removeprefix("ME-SIGNER-PHASE: ") for line in lines if line.startswith("ME-SIGNER-PHASE:")]
+                  if any(phase not in ("prepare", "pre-sign-check", "sign", "pre-push-check", "push", "readback") for phase in phases):
+                      return None
+                  boundary = [phase for phase in phases if phase in ("push", "readback")]
+                  if result.returncode == 1 and getattr(result, "stdout", ""):
+                      return None
+                  if markers[0] == "not-published":
+                      return markers[0] if not boundary else None
+                  if operation == "preview" or boundary != ["push", "readback"]:
+                      return None
+                  try:
+                      effect = json.loads(markers[0])
+                      hosts = {"mcfeuer-wsl", "mecfs-recherche01"}
+                      if (
+                          not isinstance(effect, dict) or set(effect) != {"before", "after"}
+                          or json.dumps(effect, sort_keys=True, separators=(",", ":")) != markers[0]
+                          or any(not isinstance(row, dict) or set(row) != hosts or not all(
+                              isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha)
+                              for sha in row.values()
+                          ) for row in effect.values())
+                          or effect["before"] == effect["after"]
+                      ):
+                          return None
+                  except (ValueError, KeyError, TypeError):
+                      return None
+                  return effect
+
+              child_entered = True
               try:
                   result = subprocess.run(
                       ["/usr/bin/python3", "-m", "infrastructure.guard_successor",
@@ -196,6 +252,8 @@ jobs:
                   code = "publication-outcome-unknown" if operation in ("publish", "release", "recover") else "subprocess-timeout"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
               emit_child_diagnostics(result.stderr)
+              effect = terminal_child_effect(result)
+              has_effect_marker = any(line.startswith("ME-SIGNER-EFFECT:") for line in result.stderr.splitlines())
               if result.returncode:
                   codes = {"observation-window-changed", "subprocess-timeout", "subprocess-failed",
                            "transport-or-local-io", "publication-outcome-unknown", "reviewed-identity-changed",
@@ -204,7 +262,9 @@ jobs:
                            "unexpected-local-error"}
                   matches = re.findall(r"^ME-SIGNER-FAILURE: ([a-z-]+)$", result.stderr, re.MULTILINE)
                   code = matches[0] if len(matches) == 1 and matches[0] in codes else "unclassified-child-failure"
-                  if operation in ("publish", "release", "recover") and code in {"subprocess-timeout", "unclassified-child-failure"}:
+                  if operation in ("publish", "release", "recover") and (
+                      code == "unclassified-child-failure" or (code == "subprocess-timeout" and effect is None)
+                  ):
                       code = "publication-outcome-unknown"
                   # Only an explicit positive boundary proof from the pinned
                   # child, on normal failure, may qualify a later retry. No
@@ -217,9 +277,15 @@ jobs:
                       safe.add("no-qualified-recovery-action")
                   if (result.returncode == 1 and len(no_write) == 1 and no_write[0] in safe
                       and code in {"observation-window-changed", "ci-or-queue-refused", "guard-contract-refused"}
-                      and not re.search(r"^ME-SIGNER-PHASE: (?:push|readback)$", result.stderr, re.MULTILINE)):
+                      and not re.search(r"^ME-SIGNER-PHASE: (?:push|readback)$", result.stderr, re.MULTILINE)
+                      and (not has_effect_marker or effect == "not-published")):
                       with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
                           output.write("prepublication_refusal=true\n")
+                  if result.returncode == 1 and code in codes and code != "publication-outcome-unknown":
+                      if effect == "not-published" or isinstance(effect, dict):
+                          name = "terminal_no_publication" if effect == "not-published" else "terminal_publication_verified"
+                          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                              output.write(name + "=true\n")
                   raise SystemExit(f"Signer {operation} failed: {code}; exit={result.returncode}; PR={pr}; merge={merge}")
               # Expose only fixed, validated identities to API-readable job logs.
               # Never print raw child stdout or let malformed post-publish output
@@ -237,9 +303,20 @@ jobs:
                       and all(digest64(v) for v in (value["old_guard"], value["new_guard"], *targets.values()))
                   ):
                       raise ValueError("Invalid result identities")
+                  if has_effect_marker and expected == pin:
+                      commits = [value[name] for name in ("published", "commits") if name in value]
+                      if not (
+                          (effect == "not-published" and not commits)
+                          or (isinstance(effect, dict) and commits == [effect["after"]])
+                      ):
+                          raise ValueError("Invalid terminal effect identity")
               except (ValueError, KeyError, TypeError):
                   code = "publication-outcome-unknown" if operation in ("publish", "release", "recover") else "invalid-preview-result"
                   raise SystemExit(f"Signer {operation} failed: {code}; PR={pr}; merge={merge}") from None
+              # Preserve authenticated readback before nonessential reporting.
+              if isinstance(effect, dict):
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                      output.write("terminal_publication_verified=true\n")
               report = dict(operation=operation, pr=int(pr), merge=merge, operator=pin,
                             old_guard=value["old_guard"], new_guard=value["new_guard"],
                             targets={host: targets[host] for host in hosts})
@@ -256,3 +333,11 @@ jobs:
         if: ${{ failure() && steps.guard.outcome == 'failure' && steps.guard.outputs.prepublication_refusal == 'true' }}
         shell: bash
         run: printf '%s\n' 'Exact pinned signer refused before publication; only bounded revalidation is eligible.'
+      - name: Terminal guard no publication
+        if: ${{ failure() && steps.guard.outcome == 'failure' && steps.guard.outputs.terminal_no_publication == 'true' }}
+        shell: bash
+        run: printf '%s\n' 'Exact pinned guard operation finished without publication; retry qualification is separate.'
+      - name: Terminal guard publication verified
+        if: ${{ always() && !cancelled() && steps.guard.outputs.terminal_publication_verified == 'true' }}
+        shell: bash
+        run: printf '%s\n' 'Exact pinned guard publication readback verified; installation remains a separate observation.'
